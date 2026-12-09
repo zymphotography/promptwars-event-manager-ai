@@ -40,7 +40,7 @@
   @media(max-width:640px){.grid{grid-template-columns:1fr}}
   label{display:block;font-size:13px;font-weight:700;margin-bottom:6px}
   label .req{color:var(--rose)}
-  select,input[type=date],input[type=number]{width:100%;padding:12px 13px;border:1px solid #d1d5db;border-radius:10px;font-size:15px;background:#fff;color:var(--ink);outline:none;transition:border-color .15s,box-shadow .15s}
+  select,input[type=date],input[type=text],input[type=number]{width:100%;padding:12px 13px;border:1px solid #d1d5db;border-radius:10px;font-size:15px;background:#fff;color:var(--ink);outline:none;transition:border-color .15s,box-shadow .15s}
   select:focus,input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
   .field-note{font-size:12px;color:var(--muted);margin-top:5px}
   .cta-row{display:flex;align-items:center;gap:14px;margin-top:22px;flex-wrap:wrap}
@@ -179,7 +179,8 @@
         <div>
           <label for="date">Event date <span class="req">*</span></label>
           <input type="date" id="date" required>
-          <div class="field-note" id="dateNote">Pick the day of the event.</div>
+          <input type="text" id="dateText" inputmode="numeric" placeholder="or type YYYY-MM-DD" autocomplete="off" aria-label="Event date as text" style="margin-top:8px">
+          <div class="field-note" id="dateNote">Pick the day of the event — or type it above if pasting doesn't work.</div>
         </div>
         <div>
           <label for="budget">Total budget (USD) <span class="req">*</span></label>
@@ -507,6 +508,49 @@ function uniqueTime(schedule, time) {
   return minToTime(m);
 }
 
+/* Largest gap between two consecutive guest-facing (non-setup) items. */
+function largestGap(schedule) {
+  let best = null;
+  for (let i = 0; i + 1 < schedule.length; i++) {
+    if (schedule[i][3] === "setup" || schedule[i + 1][3] === "setup") continue;
+    const g = timeToMin(schedule[i + 1][0]) - timeToMin(schedule[i][0]);
+    if (isFinite(g) && (!best || g > best.mins)) best = {from: schedule[i], to: schedule[i + 1], mins: g};
+  }
+  return best;
+}
+/* Shift every item at/after `time` later by `delta` minutes (ripple). */
+function shiftFrom(schedule, time, delta) {
+  const tm = timeToMin(time);
+  schedule.forEach(s => { if (timeToMin(s[0]) >= tm) s[0] = minToTime(timeToMin(s[0]) + delta); });
+}
+/* Approx. sunset (minutes from midnight) for the event date, northern-hemisphere
+   seasonal estimate: winter ~17:00, spring/autumn ~18:00, summer ~19:00. */
+function sunsetMin(iso) {
+  const m = new Date(iso + "T12:00:00").getMonth() + 1;
+  return (m >= 5 && m <= 8) ? 19 * 60 : (m === 11 || m === 12 || m === 1 || m === 2) ? 17 * 60 : 18 * 60;
+}
+/* Where to put a photo session. Golden hour = 30 min before sunset, but only
+   when that moment falls inside the guest-facing part of the day; otherwise a
+   plain group-photo slot 30 min after the last guest-facing item before closing. */
+function photoSlot(schedule, iso) {
+  const target = sunsetMin(iso) - 30;
+  const guestItems = schedule.filter(s => s[3] !== "setup");
+  const firstGuest = guestItems.length ? timeToMin(guestItems[0][0]) : Infinity;
+  const last = timeToMin(schedule[schedule.length - 1][0]);
+  if (isFinite(firstGuest) && target >= firstGuest && target < last) {
+    const t = uniqueTime(schedule, minToTime(target));
+    if (timeToMin(t) < last) return {time: t, golden: true};
+  }
+  const closeIdx = schedule.findIndex(s => s[3] === "close");
+  const lastIdx = (closeIdx === -1 ? schedule.length : closeIdx) - 1;
+  const base = schedule[Math.max(0, lastIdx)];
+  let t = uniqueTime(schedule, minToTime(timeToMin(base[0]) + 30));
+  if (closeIdx !== -1 && timeToMin(t) >= timeToMin(schedule[closeIdx][0])) {
+    t = uniqueTime(schedule, minToTime(timeToMin(schedule[closeIdx][0]) - 15));
+  }
+  return {time: t, golden: false};
+}
+
 /* Budget split in cents so the total always equals the input budget exactly.
    Floors each share, then hands the leftover cents to the largest remainders. */
 function splitBudget(budget, weights) {
@@ -591,33 +635,95 @@ function auditPlan(input, plan) {
         }
       });
   }
-  // Fallbacks so there are always at least two findings. Each candidate only
-  // applies when its condition holds, so the fix shown is always real.
-  const fallbacks = [
-    {
-      applies: () => true,
-      title: "Dead time in the schedule — guests idle between segments",
-      detail: "The draft left a gap where guests would stand around with nothing to do.",
-      fixLabel: "Inserted a hosted social segment to bridge the gap.",
-      fixFn: p => {
-        const idx = Math.min(3, p.schedule.length - 1);
-        const anchor = timeToMin(p.schedule[idx][0]);
-        const t = uniqueTime(p.schedule, isFinite(anchor) ? minToTime(Math.max(0, anchor - 30)) : p.schedule[idx][0]);
+  /* Long idle gap between guest-facing segments, computed from this draft. */
+  const gap = largestGap(plan.schedule);
+  if (gap && gap.mins >= 75) {
+    addIssue(
+      "Dead time in the schedule — " + gap.mins + " minutes with nothing hosted (" + gap.from[0] + "–" + gap.to[0] + ")",
+      "Between “" + gap.from[1] + "” and “" + gap.to[1] + "” guests have " + gap.mins + " minutes with no hosted activity.",
+      "Inserted a hosted social segment in the middle of the gap to bridge it.",
+      p => {
+        const g2 = largestGap(p.schedule);
+        if (!g2) return;
+        const m = minToTime(Math.floor((timeToMin(g2.from[0]) + timeToMin(g2.to[0])) / 2 / 15) * 15);
+        const t = uniqueTime(p.schedule, m);
         insertByTime(p.schedule, t, [t, "Hosted social break", "Photo corner, signature drinks and mingling — no dead time.", "social"]);
-      }
-    },
-    {
-      applies: () => true,
-      title: "No dedicated photo moment in the schedule",
-      detail: "Guests take photos anyway — without a planned slot the timeline slips.",
-      fixLabel: "Added a golden-hour photo session to the schedule.",
-      fixFn: p => {
-        const idx = Math.min(4, p.schedule.length - 1);
-        const anchor = timeToMin(p.schedule[idx][0]);
-        const t = uniqueTime(p.schedule, isFinite(anchor) ? minToTime(Math.max(0, anchor - 15)) : p.schedule[idx][0]);
-        insertByTime(p.schedule, t, [t, "Golden-hour photo session", "Planned 15 minutes for group and candid photos.", "social"]);
-      }
-    },
+      });
+  }
+  /* Back-to-back segments with no breathing room. */
+  let tight = null;
+  for (let i = 0; i + 1 < plan.schedule.length; i++) {
+    if (plan.schedule[i][3] === "setup" || plan.schedule[i + 1][3] === "setup") continue;
+    const g = timeToMin(plan.schedule[i + 1][0]) - timeToMin(plan.schedule[i][0]);
+    if (isFinite(g) && g < 30) { tight = {a: plan.schedule[i], b: plan.schedule[i + 1], mins: g}; break; }
+  }
+  if (tight) {
+    addIssue(
+      "Back-to-back segments — only " + tight.mins + " minutes between “" + tight.a[1] + "” and “" + tight.b[1] + "”",
+      "“" + tight.a[1] + "” ends right as “" + tight.b[1] + "” starts, with no buffer for transitions or delays.",
+      "Pushed “" + tight.b[1] + "” and everything after it 30 minutes later to open a buffer.",
+      p => {
+        for (let i = 0; i + 1 < p.schedule.length; i++) {
+          if (p.schedule[i][3] === "setup" || p.schedule[i + 1][3] === "setup") continue;
+          const g = timeToMin(p.schedule[i + 1][0]) - timeToMin(p.schedule[i][0]);
+          if (isFinite(g) && g < 30) { shiftFrom(p.schedule, p.schedule[i + 1][0], 30); break; }
+        }
+      });
+  }
+  /* Contingency thinner than the 5–10% safety standard. */
+  if (contPct > 0 && contPct < 6) {
+    addIssue(
+      "Contingency is only " + contPct + "% of the budget",
+      "A " + contPct + "% buffer is thin — most planners hold 5–10% back for surprises.",
+      "Raised Contingency to 8% of the budget, taken proportionally from the other categories.",
+      p => {
+        const cont = p.budget.find(b => /contingency/i.test(b.name));
+        if (cont && cont.pct < 8) {
+          p.budget.forEach(b => { if (b !== cont) b.pct = b.pct * (100 - 8) / (100 - cont.pct); });
+          cont.pct = 8;
+          p.budget = splitBudget(input.budget, p.budget.map(b => [b.name, b.pct, b.note]));
+        }
+      });
+  }
+  /* Photo moment — type-aware. Social/celebration events get a golden-hour or
+     group photo session; conferences get a press & speaker photo wall instead. */
+  const PHOTO_TYPES = ["wedding", "birthday", "corporate", "graduation", "babyshower", "reunion", "launch"];
+  const hasPhoto = plan.schedule.some(s => /photo (session|wall|moment)/i.test(s[1]));
+  if (PHOTO_TYPES.includes(input.type) && !hasPhoto) {
+    const slot = photoSlot(plan.schedule, input.date);
+    addIssue(
+      "No dedicated photo moment in the schedule",
+      "Guests take photos anyway — without a planned slot the timeline slips.",
+      slot.golden ? "Added a golden-hour photo session in the late-afternoon light." : "Added a group photo session before the farewell.",
+      p => {
+        const s2 = photoSlot(p.schedule, input.date);
+        insertByTime(p.schedule, s2.time, [s2.time, s2.golden ? "Golden-hour photo session" : "Group photo session", s2.golden ? "Planned 30 minutes for group and candid photos in the evening light." : "Planned 30 minutes for group and candid photos.", "social"]);
+      });
+  }
+  if (input.type === "conference" && !hasPhoto) {
+    addIssue(
+      "No press / speaker photo slot in the agenda",
+      "Media and sponsors expect a photo wall — without one, coverage photos happen in the hallways.",
+      "Added a press & speaker photo wall at the morning coffee break.",
+      p => {
+        const brk = p.schedule.find(s => /coffee break/i.test(s[1]));
+        const t = uniqueTime(p.schedule, brk ? brk[0] : "11:30");
+        insertByTime(p.schedule, t, [t, "Press & speaker photo wall", "Speakers and sponsors pose for media photos during the break.", "social"]);
+      });
+  }
+  /* No weather backup for outdoor-prone events. */
+  const OUTDOOR_TYPES = ["wedding", "birthday", "reunion", "graduation"];
+  if (OUTDOOR_TYPES.includes(input.type)) {
+    addIssue(
+      "No weather backup plan on the checklist",
+      "Outdoor moments (photos, garden ceremony, lawn games) have no rain plan — one shower can stall the day.",
+      "Added a weather-backup confirmation to the checklist.",
+      p => {
+        p.checklist.splice(1, 0, ["Confirm the rain / weather backup plan with the venue", "2 weeks before", "urgent"]);
+      });
+  }
+  // Fallbacks so there are always at least two findings.
+  const fallbacks = [
     {
       applies: p => !p.checklist.some(c => /emergency kit/i.test(c[0])),
       title: "No day-of emergency kit on the checklist",
@@ -801,6 +907,12 @@ function updateClProgress() {
   d.setDate(d.getDate() + 14);
   $("date").value = d.toISOString().slice(0, 10);
   $("date").min = new Date().toISOString().slice(0, 10);
+  $("dateText").value = $("date").value;
+  $("dateText").addEventListener("input", () => {
+    const v = $("dateText").value.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(v)) { const d = new Date(v + "T12:00:00"); if (!isNaN(d)) $("date").value = v; }
+  });
+  $("date").addEventListener("change", () => { $("dateText").value = $("date").value; });
 })();
 
 document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => {
@@ -838,11 +950,12 @@ $("eventForm").addEventListener("submit", async e => {
   err.classList.remove("show");
   const input = {
     type: $("type").value,
-    date: $("date").value,
+    date: $("date").value || $("dateText").value.trim(),
     budget: parseFloat($("budget").value),
     guests: parseInt($("guests").value, 10)
   };
   if (!input.date) return showErr("Please pick an event date.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date) || isNaN(new Date(input.date + "T12:00:00"))) return showErr("Please enter a valid date (YYYY-MM-DD).");
   if (daysUntil(input.date) < 0) return showErr("The event date is in the past — please pick today or a future date.");
   if (!(input.budget >= 100)) return showErr("Please enter a budget of at least $100.");
   if (input.budget > 1000000) return showErr("Budget must be $1,000,000 or less.");
