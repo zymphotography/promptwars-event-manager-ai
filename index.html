@@ -523,6 +523,18 @@ function shiftFrom(schedule, time, delta) {
   const tm = timeToMin(time);
   schedule.forEach(s => { if (timeToMin(s[0]) >= tm) s[0] = minToTime(timeToMin(s[0]) + delta); });
 }
+/* After Devil's Advocate fixes insert new items, some guest-facing pairs can
+   end up 15 minutes apart (uniqueTime bumps in 15-minute steps). Push the
+   later items forward until every guest-facing gap is at least 30 minutes.
+   Shifting a suffix uniformly preserves order and uniqueness, and fixing a
+   pair never tightens an earlier one, so one left-to-right pass converges. */
+function spreadGuestGaps(schedule) {
+  for (let i = 0; i + 1 < schedule.length; i++) {
+    if (schedule[i][3] === "setup" || schedule[i + 1][3] === "setup") continue;
+    const g = timeToMin(schedule[i + 1][0]) - timeToMin(schedule[i][0]);
+    if (isFinite(g) && g < 30) shiftFrom(schedule, schedule[i + 1][0], 30 - g);
+  }
+}
 /* Approx. sunset (minutes from midnight) for the event date, northern-hemisphere
    seasonal estimate: winter ~17:00, spring/autumn ~18:00, summer ~19:00. */
 function sunsetMin(iso) {
@@ -835,6 +847,9 @@ async function runPipeline(input) {
     logLine("log-devil", "✓ Fixed: " + issue.fixLabel, "ok"); tick();
     await wait(500);
   }
+  /* Fixes insert items on a 15-minute grid, which can leave guest-facing
+     segments 15 minutes apart. Spread them so every gap is >= 30 minutes. */
+  spreadGuestGaps(plan.schedule);
   logLine("log-devil", "<b>No remaining issues.</b> Plan approved.", "ok");
   setAgentState("agent-devil", "done", "Approved");
   setProgress(100);
