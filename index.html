@@ -130,6 +130,17 @@
   footer{text-align:center;color:var(--muted);font-size:12.5px;margin-top:44px}
   footer a{color:var(--accent);text-decoration:none}
   .hidden{display:none!important}
+  @media(max-width:640px){
+    .b-row{grid-template-columns:1fr 84px}
+    .b-row .b-amt{grid-column:2;grid-row:1}
+    .b-row .bar{grid-column:1/-1;grid-row:2}
+  }
+  @media print{
+    body{background:#fff}
+    header .steps,#formCard,#agentCard,.cta-row,footer,.tabs{display:none!important}
+    .card{box-shadow:none}
+    .panel{display:block!important}
+  }
 </style>
 </head>
 <body>
@@ -468,7 +479,7 @@ const TYPES = {
 
 /* ================= HELPERS ================= */
 const $ = id => document.getElementById(id);
-const money = n => "$" + n.toLocaleString("en-US", {minimumFractionDigits: 0, maximumFractionDigits: 0});
+const money = n => "$" + n.toLocaleString("en-US", {minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2});
 const fmtDate = iso => {
   const d = new Date(iso + "T12:00:00");
   return d.toLocaleDateString("en-US", {weekday: "long", year: "numeric", month: "long", day: "numeric"});
@@ -476,7 +487,7 @@ const fmtDate = iso => {
 const daysUntil = iso => {
   const today = new Date(); today.setHours(0,0,0,0);
   const d = new Date(iso + "T12:00:00");
-  return Math.round((d - today) / 86400000);
+  return Math.floor((d - today) / 86400000);
 };
 const timeToMin = t => { const m = /^(\d{1,2}):(\d{2})$/.exec(t || ""); return m ? (+m[1]) * 60 + (+m[2]) : Infinity; };
 const minToTime = m => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
@@ -486,6 +497,14 @@ function insertByTime(schedule, time, item) {
   let i = schedule.findIndex(s => timeToMin(s[0]) > tm);
   if (i === -1) i = schedule.length;
   schedule.splice(i, 0, item);
+}
+/* Bump a time forward in 15-minute steps until no schedule item uses it. */
+function uniqueTime(schedule, time) {
+  let m = timeToMin(time);
+  if (!isFinite(m)) return time;
+  const taken = new Set(schedule.map(s => timeToMin(s[0])));
+  while (taken.has(m)) m += 15;
+  return minToTime(m);
 }
 
 /* Budget split in cents so the total always equals the input budget exactly.
@@ -518,24 +537,31 @@ function auditPlan(input, plan) {
 
   if (lead >= 0 && lead < 7) {
     addIssue(
-      "Short lead time — only " + lead + (lead === 1 ? " day" : " days") + " to go",
-      "Vendors and venues are usually booked weeks ahead. A " + lead + "-day runway risks no-shows.",
+      lead === 0 ? "Short lead time — the event is today" : "Short lead time — only " + lead + (lead === 1 ? " day" : " days") + " to go",
+      "Vendors and venues are usually booked weeks ahead. A " + (lead === 0 ? "same-day" : lead + "-day") + " runway risks no-shows.",
       "Vendor confirmation moved to the top of the checklist and marked urgent; a final vendor call was added to the schedule.",
       p => {
         p.checklist.unshift(["Call every vendor today & confirm in writing", "Today — urgent", "urgent"]);
-        insertByTime(p.schedule, "08:00", ["08:00", "Final vendor confirmation calls", "Call venue, caterer and AV — confirm times, numbers and payments in writing.", "setup"]);
+        const t = uniqueTime(p.schedule, "08:00");
+        insertByTime(p.schedule, t, [t, "Final vendor confirmation calls", "Call venue, caterer and AV — confirm times, numbers and payments in writing.", "setup"]);
       });
   }
   if (perGuest < 30) {
+    const cat = plan.budget.find(b => /cater|food/i.test(b.name));
+    const dec = plan.budget.find(b => /décor|decor/i.test(b.name));
+    const source = dec || [...plan.budget].filter(b => b !== cat && !/contingency/i.test(b.name)).sort((a, b) => b.pct - a.pct)[0];
+    const afterPerGuest = input.budget * (cat.pct + 5) / 100 / input.guests;
+    const stillShort = afterPerGuest < 30;
     addIssue(
       "Catering budget only " + money(perGuest) + " per guest",
       "Typical catering runs $30–$60 per guest. At " + money(perGuest) + " per guest the menu would be thin.",
-      "Shifted 5% of the budget from Décor to Catering so the food budget is realistic.",
+      "Shifted 5% of the budget from " + source.name + " to " + cat.name + " (now " + money(afterPerGuest) + " per guest)" + (stillShort ? " — still below the $30 standard, so a budget rethink was added to the checklist." : "."),
       p => {
-        const cat = p.budget.find(b => /cater|food/i.test(b.name));
-        const dec = p.budget.find(b => /décor|decor/i.test(b.name));
-        if (cat && dec && dec.pct > 5) { dec.pct -= 5; cat.pct += 5; }
+        const c2 = p.budget.find(b => /cater|food/i.test(b.name));
+        const s2 = p.budget.find(b => b.name === source.name);
+        if (c2 && s2 && s2.pct > 5) { s2.pct -= 5; c2.pct += 5; }
         p.budget = splitBudget(input.budget, p.budget.map(b => [b.name, b.pct, b.note]));
+        if (stillShort) p.checklist.unshift(["Revisit the budget or guest list — catering is still below the $30/person standard", "This week — urgent", "urgent"]);
       });
   }
   if (input.guests >= 150) {
@@ -545,10 +571,12 @@ function auditPlan(input, plan) {
       "Added a venue-capacity confirmation to the checklist and a final-headcount call to the schedule.",
       p => {
         p.checklist.splice(2, 0, ["Confirm venue max capacity & seating layout for " + input.guests + " guests", "2 weeks before", "urgent"]);
-        insertByTime(p.schedule, "07:30", ["07:30", "Final headcount call with the caterer", "Lock the final number — late changes cost extra.", "setup"]);
+        const t = uniqueTime(p.schedule, "07:30");
+        insertByTime(p.schedule, t, [t, "Final headcount call with the caterer", "Lock the final number — late changes cost extra.", "setup"]);
       });
   }
-  if (perGuest > 300) {
+  const contPct = (plan.budget.find(b => /contingency/i.test(b.name)) || {pct: 0}).pct;
+  if (perGuest > 300 && contPct < 10) {
     addIssue(
       "Very high spend — " + money(perGuest) + " per guest",
       "Premium budgets invite overspend. A contingency protects you from last-minute upgrades.",
@@ -563,20 +591,9 @@ function auditPlan(input, plan) {
         }
       });
   }
-  // Fallbacks so there are always exactly two findings. Each candidate only
+  // Fallbacks so there are always at least two findings. Each candidate only
   // applies when its condition holds, so the fix shown is always real.
   const fallbacks = [
-    {
-      applies: p => !p.budget.some(b => /contingency/i.test(b.name)),
-      title: "No contingency buffer in the draft budget",
-      detail: "The first draft allocated every dollar to named categories. One surprise expense would break the budget.",
-      fixLabel: "Carved out a 5% contingency, taken proportionally from the other categories.",
-      fixFn: p => {
-        p.budget.forEach(b => { b.pct = b.pct * 0.95; });
-        p.budget.push({name: "Contingency", note: "Safety buffer for surprises", pct: 5, cents: 0, frac: 0});
-        p.budget = splitBudget(input.budget, p.budget.map(b => [b.name, b.pct, b.note]));
-      }
-    },
     {
       applies: () => true,
       title: "Dead time in the schedule — guests idle between segments",
@@ -585,8 +602,8 @@ function auditPlan(input, plan) {
       fixFn: p => {
         const idx = Math.min(3, p.schedule.length - 1);
         const anchor = timeToMin(p.schedule[idx][0]);
-        const t = isFinite(anchor) ? minToTime(Math.max(0, anchor - 30)) : p.schedule[idx][0];
-        p.schedule.splice(idx, 0, [t, "Hosted social break", "Photo corner, signature drinks and mingling — no dead time.", "social"]);
+        const t = uniqueTime(p.schedule, isFinite(anchor) ? minToTime(Math.max(0, anchor - 30)) : p.schedule[idx][0]);
+        insertByTime(p.schedule, t, [t, "Hosted social break", "Photo corner, signature drinks and mingling — no dead time.", "social"]);
       }
     },
     {
@@ -597,8 +614,8 @@ function auditPlan(input, plan) {
       fixFn: p => {
         const idx = Math.min(4, p.schedule.length - 1);
         const anchor = timeToMin(p.schedule[idx][0]);
-        const t = isFinite(anchor) ? minToTime(Math.max(0, anchor - 15)) : p.schedule[idx][0];
-        p.schedule.splice(idx, 0, [t, "Golden-hour photo session", "Planned 15 minutes for group and candid photos.", "social"]);
+        const t = uniqueTime(p.schedule, isFinite(anchor) ? minToTime(Math.max(0, anchor - 15)) : p.schedule[idx][0]);
+        insertByTime(p.schedule, t, [t, "Golden-hour photo session", "Planned 15 minutes for group and candid photos.", "social"]);
       }
     },
     {
@@ -615,7 +632,7 @@ function auditPlan(input, plan) {
     if (issues.length >= 2) break;
     if (fb.applies(plan)) addIssue(fb.title, fb.detail, fb.fixLabel, fb.fixFn);
   }
-  return issues.slice(0, 2);
+  return issues.slice(0, 3);
 }
 
 /* ================= PIPELINE ================= */
@@ -673,10 +690,15 @@ async function runPipeline(input) {
   $("pipeNote").firstChild.textContent = "Mastermind is breaking the event down… ";
   logLine("log-mastermind", "Reading brief: <b>" + plan.label + "</b> · " + fmtDate(input.date) + " · " + money(input.budget) + " · " + input.guests + " guests");
   await wait(700);
-  for (const task of plan.tasks) {
-    logLine("log-mastermind", "Split &amp; assigned: <b>" + task + "</b>"); tick();
+  for (let i = 0; i < plan.tasks.length; i++) {
+    logLine("log-mastermind", "Split &amp; assigned: <b>" + plan.tasks[i] + "</b>"); tick();
     await wait(320);
-    if (skipAnim) break;
+    if (skipAnim) {
+      for (let j = i + 1; j < plan.tasks.length; j++) {
+        logLine("log-mastermind", "Split &amp; assigned: <b>" + plan.tasks[j] + "</b>"); tick();
+      }
+      break;
+    }
   }
   setAgentState("agent-mastermind", "done", "Done");
   logLine("log-mastermind", "<b>" + plan.tasks.length + " workstreams</b> handed to Workhorse.", "ok");
@@ -823,7 +845,9 @@ $("eventForm").addEventListener("submit", async e => {
   if (!input.date) return showErr("Please pick an event date.");
   if (daysUntil(input.date) < 0) return showErr("The event date is in the past — please pick today or a future date.");
   if (!(input.budget >= 100)) return showErr("Please enter a budget of at least $100.");
+  if (input.budget > 1000000) return showErr("Budget must be $1,000,000 or less.");
   if (!(input.guests >= 1)) return showErr("Please enter at least 1 guest.");
+  if (input.guests > 5000) return showErr("Guest count must be 5,000 or less.");
   function showErr(msg) { err.textContent = msg; err.classList.add("show"); }
 
   skipAnim = false;
